@@ -1,14 +1,11 @@
 import io
 import json
 import mimetypes
-import os
 import streamlit as st
 from google import genai
 from google.genai import types
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseUpload
-from google_auth_oauthlib.flow import InstalledAppFlow
-from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from PIL import Image
 from pydantic import BaseModel
@@ -19,33 +16,27 @@ class PosterInfo(BaseModel):
     media_type: str
 
 
-# Google Drive tənzimləmələri
-BASE_DIR = r"F:\1"
-SERVICE_ACCOUNT_FILE = os.path.join(
-    BASE_DIR,
-    "client_secret_893908135703-s6o2sutajvv99d2lkki9ku91sr1gdsqc.apps.googleusercontent.com.json",
-)
-TOKEN_FILE = os.path.join(BASE_DIR, "token.json")
-FOLDER_ID = "1bvGVt8HUmIRgANssOP2doW1pYf52GuZX"
-
+# Google Drive tənzimləmələri (Streamlit Secrets üzərindən)
+FOLDER_ID = st.secrets.get("GDRIVE_FOLDER_ID", "1bvGVt8HUmIRgANssOP2doW1pYf52GuZX")
 SCOPES = ["https://www.googleapis.com/auth/drive.file"]
 
 
 def authenticate_google_drive():
     try:
-        creds = None
-        if os.path.exists(TOKEN_FILE):
-            creds = Credentials.from_authorized_user_file(TOKEN_FILE, SCOPES)
-        if not creds or not creds.valid:
-            if creds and creds.expired and creds.refresh_token:
-                creds.refresh(Request())
-            else:
-                flow = InstalledAppFlow.from_client_secrets_file(
-                    SERVICE_ACCOUNT_FILE, SCOPES
-                )
-                creds = flow.run_local_server(port=0)
-            with open(TOKEN_FILE, "w", encoding="utf-8") as token:
-                token.write(creds.to_json())
+        # Streamlit Cloud-da st.secrets["google_oauth"] içində client_id, client_secret və refresh_token saxlayın
+        oauth_cfg = st.secrets.get("google_oauth")
+        if not oauth_cfg:
+            st.error("Google Drive üçün `google_oauth` ayarları `st.secrets` daxilində tapılmadı.")
+            return None
+
+        creds = Credentials(
+            token=None,
+            refresh_token=oauth_cfg["refresh_token"],
+            token_uri="https://oauth2.googleapis.com/token",
+            client_id=oauth_cfg["client_id"],
+            client_secret=oauth_cfg["client_secret"],
+            scopes=SCOPES,
+        )
         return build("drive", "v3", credentials=creds)
     except Exception as e:
         st.error(f"Xəta: {e}")
