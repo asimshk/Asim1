@@ -16,27 +16,7 @@ class PosterInfo(BaseModel):
     title: str
     media_type: str
 # Google Drive tənzimləmələri
-SERVICE_ACCOUNT_FILE = "client_secret_893908135703-s6o2sutajvv99d2lkki9ku91sr1gdsqc.apps.googleusercontent.com.json"  # JSON faylınızın adı
-FOLDER_ID = "1bvGVt8HUmIRgANssOP2doW1pYf52GuZX"  # Bura Google Disk qovluq ID-nizi yazın
 
-SCOPES = ['https://www.googleapis.com/auth/drive.file']
-
-def authenticate_google_drive():
-    try:   
-        creds = None
-        if os.path.exists('token.json'):
-            creds = Credentials.from_authorized_user_file('token.json', SCOPES)
-        if not creds or not creds.valid:
-            if creds and creds.expired and creds.refresh_token:
-                creds.refresh(Request())
-            else:
-                flow = InstalledAppFlow.from_client_secrets_file(SERVICE_ACCOUNT_FILE, SCOPES)
-                creds = flow.run_local_server(port=0)
-            with open('token.json', 'w') as token:
-                token.write(creds.to_json())
-        return build('drive', 'v3', credentials=creds)
-    except Exception as e:
-        st.error(f"Xəta: {e}")
 
 def upload_poster_to_drive(file_path, file_name):
     drive_service = authenticate_google_drive()
