@@ -1,9 +1,14 @@
 import base64
+import csv
+import hashlib
 import html
 import io
 import json
 import mimetypes
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 import streamlit as st
@@ -91,7 +96,40 @@ def count_files(drive_service, folder_id: str) -> int:
             return total
 
 
-def upload_poster_to_drive(file_bytes: bytes, file_name: str, mime_type: str, media_type: str) -> bool:
+def get_existing_posters():
+    """Diskdə artıq olan posterlərin MD5 izlərini və IMDb ID-lərini toplayır."""
+    drive_service = authenticate_google_drive()
+    if not drive_service:
+        raise RuntimeError("Drive xidməti başlamadı.")
+
+    folder_ids = [
+        FOLDER_ID,  # əvvəllər birbaşa əsas qovluğa yüklənənlər
+        get_or_create_folder(drive_service, MOVIE_FOLDER_NAME),
+        get_or_create_folder(drive_service, SERIES_FOLDER_NAME),
+    ]
+    hashes, imdb_ids = set(), set()
+    for folder_id in folder_ids:
+        page_token = None
+        while True:
+            result = drive_service.files().list(
+                q=f"'{folder_id}' in parents and trashed = false",
+                fields="nextPageToken, files(md5Checksum, appProperties)",
+                pageSize=1000,
+                pageToken=page_token,
+            ).execute()
+            for f in result.get("files", []):
+                if "md5Checksum" in f:
+                    hashes.add(f["md5Checksum"])
+                imdb_id = (f.get("appProperties") or {}).get("imdb_id")
+                if imdb_id:
+                    imdb_ids.add(imdb_id)
+            page_token = result.get("nextPageToken")
+            if not page_token:
+                break
+    return hashes, imdb_ids
+
+
+def upload_poster_to_drive(file_bytes: bytes, file_name: str, mime_type: str, media_type: str, imdb_id: str = None) -> bool:
     drive_service = authenticate_google_drive()
     if not drive_service:
         st.error("Drive xidməti başlamadı.")
@@ -101,6 +139,8 @@ def upload_poster_to_drive(file_bytes: bytes, file_name: str, mime_type: str, me
         folder_name = SERIES_FOLDER_NAME if media_type == "serial" else MOVIE_FOLDER_NAME
         folder_id = get_or_create_folder(drive_service, folder_name)
         file_metadata = {"name": file_name, "parents": [folder_id]}
+        if imdb_id:
+            file_metadata["appProperties"] = {"imdb_id": imdb_id}
         media = MediaIoBaseUpload(
             io.BytesIO(file_bytes), mimetype=mime_type, resumable=True
         )
@@ -111,6 +151,67 @@ def upload_poster_to_drive(file_bytes: bytes, file_name: str, mime_type: str, me
     except Exception as e:
         st.error(f"Yükləmə xətası verdi ({file_name}): {e}")
         return False
+
+
+def make_filename(title: str, mime_type: str) -> str:
+    clean_name = "".join(
+        c for c in title if c.isalnum() or c in (" ", "-", "_")
+    ).strip()
+    extension = mimetypes.guess_extension(mime_type) or ".jpg"
+    if extension == ".jpe":
+        extension = ".jpg"
+    return f"{clean_name or 'untitled'}{extension}"
+
+
+def read_imdb_csv(file_bytes: bytes):
+    """IMDb-dən ixrac edilmiş CSV faylını oxuyur."""
+    try:
+        text = file_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = file_bytes.decode("latin-1")
+
+    reader = csv.DictReader(io.StringIO(text))
+    if not {"Const", "Title", "Title Type"} <= set(reader.fieldnames or []):
+        raise ValueError("Bu IMDb CSV faylı deyil: `Const`, `Title`, `Title Type` sütunları tapılmadı.")
+
+    items, seen = [], set()
+    for row in reader:
+        imdb_id = (row.get("Const") or "").strip()
+        if not imdb_id.startswith("tt") or imdb_id in seen:
+            continue
+        seen.add(imdb_id)
+        kind = "".join(c for c in (row.get("Title Type") or "").lower() if c.isalnum())
+        if kind in ("tvseries", "tvminiseries"):
+            media_type = "serial"
+        elif kind in ("tvepisode", "videogame", "podcastseries", "podcastepisode"):
+            media_type = None  # film və serial deyil, ötürülür
+        else:
+            media_type = "film"
+        items.append({"imdb_id": imdb_id, "title": (row.get("Title") or imdb_id).strip(), "media_type": media_type})
+    return items
+
+
+def http_get(url: str) -> bytes:
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(url, timeout=20) as response:
+                return response.read()
+        except urllib.error.HTTPError as e:
+            if e.code != 429 or attempt == 2:
+                raise
+            time.sleep(2)
+
+
+def download_imdb_poster(imdb_id: str, media_type: str, tmdb_key: str):
+    """IMDb ID-yə görə posteri TMDB-dən yükləyir. Poster yoxdursa None qaytarır."""
+    query = urllib.parse.urlencode({"api_key": tmdb_key, "external_source": "imdb_id"})
+    found = json.loads(http_get(f"https://api.themoviedb.org/3/find/{imdb_id}?{query}"))
+    keys = ["tv_results", "movie_results"] if media_type == "serial" else ["movie_results", "tv_results"]
+    for key in keys:
+        for entry in found.get(key, []):
+            if entry.get("poster_path"):
+                return http_get(f"https://image.tmdb.org/t/p/w500{entry['poster_path']}")
+    return None
 
 
 def show_counters(placeholder):
@@ -241,8 +342,20 @@ st.markdown(
         border-radius: 8px;
         border: 1px solid rgba(255, 255, 255, 0.35);
     }
-    .st-key-analyze_btn button, .st-key-next_btn button {
+    .st-key-next_btn, .st-key-next_btn .stButton {
+        width: 100% !important;
+        display: flex;
+        flex-direction: column;
+        align-items: flex-end !important;
+    }
+    .st-key-next_btn button {
+        width: auto;
+        min-width: 160px;
+    }
+    .st-key-analyze_btn button {
         width: 100%;
+    }
+    .st-key-analyze_btn button, .st-key-next_btn button {
         color: #ffffff;
         border: none;
         font-weight: 700;
@@ -305,32 +418,75 @@ uploaded_files = st.file_uploader(
     key=f"uploader_{st.session_state.get('uploader_key', 0)}",
 )
 
+csv_file = st.file_uploader(
+    "IMDb CSV faylı seçin (.csv)",
+    type=["csv"],
+    key=f"csv_{st.session_state.get('uploader_key', 0)}",
+)
+
 if len(uploaded_files) > MAX_FILES:
     st.warning(f"Maksimum {MAX_FILES} şəkil qəbul edilir. Yalnız ilk {MAX_FILES} şəkil istifadə olunacaq.")
     uploaded_files = uploaded_files[:MAX_FILES]
 
-if uploaded_files:
-    show_preview_grid(uploaded_files)
-
+# Düymələr yükləmə sahələrinin altında sabit qalır
 col1, col2 = st.columns([1, 1])
 with col1:
     analyze_btn = st.button("ANALİZ ET", key="analyze_btn")
 with col2:
     st.button("NÖVBƏTİ", key="next_btn", on_click=reset_page)
 
-if analyze_btn:
-    if not api_key:
+# Düymələrdən aşağıda: əvvəlcə nəticələr, sonra önbaxış
+output_area = st.container()
+
+if uploaded_files:
+    show_preview_grid(uploaded_files)
+
+
+def process_uploads():
+    csv_items = []
+    if csv_file is not None:
+        try:
+            csv_items = read_imdb_csv(csv_file.getvalue())
+        except Exception as e:
+            st.error(f"CSV oxunmadı: {e}")
+
+    tmdb_key = st.secrets.get("TMDB_API_KEY")
+    if csv_items and not tmdb_key:
+        st.error("CSV üçün `TMDB_API_KEY` `st.secrets` daxilində tapılmadı.")
+        csv_items = []
+
+    images = uploaded_files
+    if images and not api_key:
         st.error("Zəhmət olmasa API açarını daxil edin!")
-    elif not uploaded_files:
-        st.error("Zəhmət olmasa əvvəlcə poster şəkli seçin!")
-    else:
-        uploaded_count = 0
-        results = []
-        with st.spinner("Gemini intellektli təhlil edilir..."):
-            progress = st.progress(0.0)
-            for index, uploaded_file in enumerate(uploaded_files, start=1):
-                try:
-                    file_bytes = uploaded_file.getvalue()
+        images = []
+
+    if not images and not csv_items:
+        return
+
+    try:
+        existing_hashes, existing_imdb_ids = get_existing_posters()
+    except Exception as e:
+        st.error(f"Təkrar posterləri yoxlamaq mümkün olmadı, yükləmə dayandırıldı: {e}")
+        return
+
+    results, duplicates, no_poster, skipped = [], [], [], []
+    total = len(images) + len(csv_items)
+    done = 0
+
+    with st.spinner("Gemini intellektli təhlil edilir..." if images else "CSV faylı işlənir..."):
+        progress = st.progress(0.0)
+
+        # 1) Əl ilə seçilmiş poster şəkilləri
+        for uploaded_file in images:
+            done += 1
+            try:
+                file_bytes = uploaded_file.getvalue()
+
+                # Təkrar poster: nə analiz edilir, nə də yüklənir
+                file_hash = hashlib.md5(file_bytes).hexdigest()
+                if file_hash in existing_hashes:
+                    duplicates.append(uploaded_file.name)
+                else:
                     client = genai.Client(api_key=api_key)
                     mime_type = mimetypes.guess_type(uploaded_file.name)[0]
                     if not mime_type:
@@ -362,27 +518,70 @@ if analyze_btn:
 
                     title = str(data.get("title", "Naməlum")).strip()
                     media_type = str(data.get("media_type", "film")).strip().lower()
-
-                    clean_name = "".join(
-                        c for c in title if c.isalnum() or c in (" ", "-", "_")
-                    ).strip()
-                    extension = mimetypes.guess_extension(mime_type) or ".jpg"
-                    if extension == ".jpe":
-                        extension = ".jpg"
-                    new_filename = f"{clean_name or 'untitled'}{extension}"
+                    new_filename = make_filename(title, mime_type)
 
                     # Faylın Diskə yüklənməsi funksiyasının çağırılması
                     if upload_poster_to_drive(file_bytes, new_filename, mime_type, media_type):
-                        uploaded_count += 1
+                        existing_hashes.add(file_hash)
                         results.append({"Müəyyən olunan Ad": title, "Kateqoriya": media_type.upper()})
 
-                except Exception as e:
-                    st.error(f"Xəta baş verdi ({uploaded_file.name}): {e}")
+            except Exception as e:
+                st.error(f"Xəta baş verdi ({uploaded_file.name}): {e}")
 
-                progress.progress(index / len(uploaded_files))
+            progress.progress(done / total)
 
-        if results:
-            st.success(f"Analiz tamamlandı! {uploaded_count}/{len(uploaded_files)} poster yükləndi.")
-            st.table(results)
-            show_counters(counters_placeholder)
-            show_toast("Yükləmə tamamlandı")
+        # 2) IMDb CSV faylındakı film və seriallar
+        for item in csv_items:
+            done += 1
+            title, media_type, imdb_id = item["title"], item["media_type"], item["imdb_id"]
+            try:
+                if media_type is None:
+                    skipped.append(title)
+                elif imdb_id in existing_imdb_ids:
+                    duplicates.append(title)
+                else:
+                    poster = download_imdb_poster(imdb_id, media_type, tmdb_key)
+                    if poster is None:
+                        no_poster.append(title)
+                    else:
+                        file_hash = hashlib.md5(poster).hexdigest()
+                        if file_hash in existing_hashes:
+                            duplicates.append(title)
+                        elif upload_poster_to_drive(
+                            poster, make_filename(title, "image/jpeg"), "image/jpeg", media_type, imdb_id
+                        ):
+                            existing_hashes.add(file_hash)
+                            existing_imdb_ids.add(imdb_id)
+                            results.append({"Müəyyən olunan Ad": title, "Kateqoriya": media_type.upper()})
+            except urllib.error.HTTPError as e:
+                if e.code == 401:
+                    st.error("TMDB açarı yanlışdır. `TMDB_API_KEY` dəyərini yoxlayın.")
+                    break
+                st.error(f"Xəta baş verdi ({title}): HTTP {e.code}")
+            except Exception as e:
+                st.error(f"Xəta baş verdi ({title}): {e}")
+
+            progress.progress(done / total)
+
+    if duplicates:
+        st.warning(f"Artıq mövcud olduğu üçün yüklənmədi ({len(duplicates)}): " + ", ".join(duplicates))
+    if no_poster:
+        st.warning(f"Posteri tapılmadı ({len(no_poster)}): " + ", ".join(no_poster))
+    if skipped:
+        st.info(f"Film və ya serial olmadığı üçün ötürüldü ({len(skipped)}): " + ", ".join(skipped))
+
+    if results:
+        st.success(f"Analiz tamamlandı! {len(results)}/{total} poster yükləndi.")
+        st.table(results)
+        show_counters(counters_placeholder)
+        show_toast("Yükləmə tamamlandı")
+
+
+if analyze_btn:
+    with output_area:
+        if not uploaded_files and csv_file is None:
+            st.error("Zəhmət olmasa əvvəlcə poster şəkli və ya CSV faylı seçin!")
+        else:
+            process_uploads()
+
+st.caption("This product uses the TMDB API but is not endorsed or certified by TMDB.")
