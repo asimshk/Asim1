@@ -44,8 +44,8 @@ PAGE_HOME = "🏠 Ana səhifə"
 PAGE_MANUAL = "📤 Şəkillə poster əlavə et"
 PAGE_CSV = "📄 IMDb CSV ilə əlavə et"
 PAGE_SEARCH = "🔎 Ad ilə axtar"
-PAGE_REFRESH = "🛠 Köhnələri yenilə"
-PAGES = [PAGE_HOME, PAGE_MANUAL, PAGE_CSV, PAGE_SEARCH, PAGE_REFRESH]
+PAGE_WATCH = "🔖 İstək siyahısı"
+PAGES = [PAGE_HOME, PAGE_WATCH, PAGE_MANUAL, PAGE_CSV, PAGE_SEARCH]
 
 SECTIONS = [
     ("top", "⭐ İzləmədiyiniz yüksək reytinqlilər"),
@@ -613,7 +613,6 @@ def process_items(images, csv_items, api_key, tmdb_key):
 
 
 def page_home():
-    st.markdown("## 🎬 FİLMLƏR")
     if not st.secrets.get("TMDB_API_KEY"):
         st.info("Kəşf siyahıları üçün `TMDB_API_KEY` `st.secrets` daxilində olmalıdır.")
         return
@@ -628,41 +627,78 @@ def page_home():
     wl_keys = {w["key"] for w in st.session_state.get("watchlist", [])}
     today_iso = date.today().isoformat()
 
-    for kind, heading in (("movie", None), ("tv", "## 📺 SERİALLAR")):
-        if heading:
-            st.markdown(heading)
+    for kind, text, css in (("movie", "FİLMLƏR", "movies"), ("tv", "SERİALLAR", "series")):
+        st.markdown(f'<div class="kind-head {css}">{text}</div>', unsafe_allow_html=True)
         for section, label in SECTIONS:
-            st.markdown(f"##### {label}")
+            with st.container(key=f"sec_{section}_{kind}"):
+                st.markdown(f'<div class="sec-title sec-{section}">{label}</div>', unsafe_allow_html=True)
+                try:
+                    items = fetch_section(kind, section, today_iso)
+                except urllib.error.HTTPError as e:
+                    st.warning("TMDB açarı yanlışdır." if e.code == 401 else f"TMDB xətası: HTTP {e.code}")
+                    continue
+                except Exception as e:
+                    st.warning(f"Siyahı yüklənmədi: {e}")
+                    continue
+
+                items = [
+                    i for i in items
+                    if i["key"] not in watched_keys and normalize(i["title"]) not in watched_names
+                ][:10]
+                if not items:
+                    st.caption("Göstərmək üçün yeni nəticə yoxdur.")
+                    continue
+
+                for start in range(0, len(items), 5):
+                    cols = st.columns(5)
+                    for col, item in zip(cols, items[start:start + 5]):
+                        uid = f"{kind}_{section}_{item['key'].split(':')[1]}"
+                        with col:
+                            with st.container(key=f"card_{uid}"):
+                                st.markdown(poster_card_html(item, card_meta(item, section)), unsafe_allow_html=True)
+                                st.button(
+                                    "✓" if item["key"] in wl_keys else "＋",
+                                    key=f"wl_{uid}",
+                                    on_click=toggle_watchlist,
+                                    args=(item,),
+                                )
+
+
+def page_watchlist():
+    wl = st.session_state.get("watchlist", [])
+    if not wl:
+        st.info("İstək siyahısı boşdur. Ana səhifədə posterin üstündəki ＋ işarəsinə basın.")
+        return
+
+    for w in list(wl):
+        c1, c2, c3, c4 = st.columns([2, 5, 3, 3])
+        with c1:
+            st.markdown(
+                f'<img src="{TMDB_IMG}w154{w["poster_path"]}" style="width:100%;border-radius:6px">',
+                unsafe_allow_html=True,
+            )
+        with c2:
+            year = f" ({w['year']})" if w.get("year") else ""
+            kind_label = "Film" if w["kind"] == "movie" else "Serial"
+            st.markdown(f"**{html.escape(w['title'])}**{year}  \n{kind_label}")
+        with c3:
+            watched_clicked = st.button("İzlədim", key=f"watched_{w['key']}", help="Posteri Diskə yüklə")
+        with c4:
+            remove_clicked = st.button("Çıxar", key=f"remove_{w['key']}")
+        if remove_clicked:
+            remove_from_watchlist(w["key"])
+            st.rerun()
+        if watched_clicked:
             try:
-                items = fetch_section(kind, section, today_iso)
-            except urllib.error.HTTPError as e:
-                st.warning("TMDB açarı yanlışdır." if e.code == 401 else f"TMDB xətası: HTTP {e.code}")
-                continue
+                status = upload_tmdb_item(w, get_library())
             except Exception as e:
-                st.warning(f"Siyahı yüklənmədi: {e}")
-                continue
-
-            items = [
-                i for i in items
-                if i["key"] not in watched_keys and normalize(i["title"]) not in watched_names
-            ][:10]
-            if not items:
-                st.caption("Göstərmək üçün yeni nəticə yoxdur.")
-                continue
-
-            for start in range(0, len(items), 5):
-                cols = st.columns(5)
-                for col, item in zip(cols, items[start:start + 5]):
-                    uid = f"{kind}_{section}_{item['key'].split(':')[1]}"
-                    with col:
-                        with st.container(key=f"card_{uid}"):
-                            st.markdown(poster_card_html(item, card_meta(item, section)), unsafe_allow_html=True)
-                            st.button(
-                                "✓" if item["key"] in wl_keys else "＋",
-                                key=f"wl_{uid}",
-                                on_click=toggle_watchlist,
-                                args=(item,),
-                            )
+                st.error(f"Xəta: {e}")
+                status = "error"
+            if status == "dup":
+                remove_from_watchlist(w["key"])
+            if status in ("ok", "dup"):
+                st.session_state.pop("library", None)
+                st.rerun()
 
 
 def page_manual():
@@ -814,48 +850,6 @@ def page_search():
                 st.checkbox("Seç", key=f"sel_{item['key']}", disabled=exists)
 
 
-def page_refresh():
-    st.write(
-        "Əl ilə (şəkillə) yüklədiyiniz köhnə posterlərin adına görə TMDB-də ID-lərini tapıb Diskə yazır. "
-        "Bundan sonra onlar ana səhifədəki təkliflərdə görünmür."
-    )
-    if not st.secrets.get("TMDB_API_KEY"):
-        st.error("`TMDB_API_KEY` `st.secrets` daxilində olmalıdır.")
-        return
-
-    if st.button("KÖHNƏLƏRİ YENİLƏ", key="refresh_btn"):
-        try:
-            lib = get_library(force=True)
-        except Exception as e:
-            st.error(f"Diskə qoşulmaq mümkün olmadı: {e}")
-            return
-        drive_service = authenticate_google_drive()
-        todo = [f for f in lib["files"] if not f["tmdb_key"]]
-        if not todo:
-            st.success("Yenilənəcək poster yoxdur.")
-            return
-
-        updated, unmatched = 0, []
-        progress = st.progress(0.0)
-        for index, f in enumerate(todo, start=1):
-            try:
-                media_type = "serial" if f["kind"] == "serial" else "film"
-                props = lookup_tmdb(f["name"], media_type)
-                if props:
-                    drive_service.files().update(fileId=f["id"], body={"appProperties": props}).execute()
-                    updated += 1
-                else:
-                    unmatched.append(f["name"])
-            except Exception as e:
-                st.error(f"Xəta baş verdi ({f['name']}): {e}")
-            progress.progress(index / len(todo))
-
-        st.session_state.pop("library", None)
-        st.success(f"{updated}/{len(todo)} poster yeniləndi.")
-        if unmatched:
-            st.warning("TMDB-də tapılmadı: " + ", ".join(unmatched))
-
-
 # ------------------------------------------------------------------- Səhifə
 st.set_page_config(page_title="Yeni izlədiyim film", layout="wide", initial_sidebar_state="collapsed")
 
@@ -910,13 +904,6 @@ st.markdown(
         min-width: 0 !important;
         flex: 1 1 0 !important;
         width: auto !important;
-    }
-
-    /* Yuxarı sağ: istək siyahısı */
-    .st-key-wl_top {
-        display: flex;
-        flex-direction: column;
-        align-items: flex-end;
     }
 
     .counters {
@@ -986,15 +973,64 @@ st.markdown(
     }
     [class*="st-key-card_"] {
         position: relative;
-        gap: 0.25rem;
     }
-    [class*="st-key-card_"] .stButton {
-        position: absolute;
-        top: 4px;
-        left: 4px;
-        width: auto;
+    /* ＋ düyməsi posterin sol yuxarı küncünə sabitlənir */
+    [class*="st-key-card_"] [data-testid="stElementContainer"]:has(button) {
+        position: absolute !important;
+        top: 6px;
+        left: 6px;
+        width: auto !important;
+        height: auto !important;
+        margin: 0 !important;
         z-index: 5;
     }
+    [class*="st-key-card_"] .stButton {
+        width: auto;
+    }
+
+    /* FİLMLƏR / SERİALLAR başlıqları */
+    .kind-head {
+        text-align: center;
+        font-family: 'Montserrat Alternates', sans-serif;
+        font-weight: 900;
+        font-size: clamp(1.4rem, 5vw, 2.4rem);
+        letter-spacing: 4px;
+        padding: 8px 12px;
+        border-radius: 14px;
+        margin: 18px 0 12px;
+        background: rgba(0, 0, 0, 0.45);
+    }
+    .kind-head.movies {
+        color: #ff4ecd;
+        border: 2px solid #ff2fd0;
+        text-shadow: 0 0 6px #ff2fd0, 0 0 16px #ff2fd0;
+        box-shadow: 0 0 12px #ff2fd0, inset 0 0 12px rgba(255, 47, 208, 0.35);
+    }
+    .kind-head.series {
+        color: #5cf0ff;
+        border: 2px solid #00e5ff;
+        text-shadow: 0 0 6px #00e5ff, 0 0 16px #00e5ff;
+        box-shadow: 0 0 12px #00e5ff, inset 0 0 12px rgba(0, 229, 255, 0.35);
+    }
+
+    /* Hər bölmə öz rəngli çərçivəsində */
+    [class*="st-key-sec_"] {
+        border: 2px solid;
+        border-radius: 14px;
+        padding: 10px 10px 6px;
+        margin-bottom: 14px;
+        background: rgba(0, 0, 0, 0.35);
+    }
+    .sec-title {
+        font-family: 'Montserrat Alternates', sans-serif;
+        font-weight: 900;
+        font-size: 1.05rem;
+        margin-bottom: 4px;
+    }
+    .sec-top, [class*="st-key-sec_top_"] { color: #ffc400; border-color: #ffc400; }
+    .sec-new, [class*="st-key-sec_new_"] { color: #29b6f6; border-color: #29b6f6; }
+    .sec-gems, [class*="st-key-sec_gems_"] { color: #b57bff; border-color: #b57bff; }
+    .sec-soon, [class*="st-key-sec_soon_"] { color: #ff8a3d; border-color: #ff8a3d; }
     [class*="st-key-card_"] .stButton button {
         min-height: 0;
         padding: 0 9px;
@@ -1030,6 +1066,45 @@ st.markdown(
     [class*="st-key-analyze_"] button:hover, [class*="st-key-next_"] button:hover {
         filter: brightness(1.15);
         color: #ffffff;
+    }
+    /* Yuxarı qayıt oxu */
+    [data-testid="stMain"] {
+        scroll-behavior: smooth;
+    }
+    .to-top {
+        position: fixed;
+        right: 16px;
+        bottom: 20px;
+        z-index: 999;
+        width: 48px;
+        height: 48px;
+        border-radius: 50%;
+        background: #911e42;
+        color: #ffffff !important;
+        font-size: 1.5rem;
+        font-weight: 900;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        text-decoration: none !important;
+        box-shadow: 0 4px 14px rgba(0, 0, 0, 0.55);
+        border: 2px solid rgba(255, 255, 255, 0.6);
+    }
+    @supports (animation-timeline: scroll()) {
+        [data-testid="stMain"] {
+            scroll-timeline: --pagescroll block;
+        }
+        .to-top {
+            opacity: 0;
+            pointer-events: none;
+            animation: showtop linear both;
+            animation-timeline: --pagescroll;
+            animation-range: 150px 300px;
+        }
+        @keyframes showtop {
+            from { opacity: 0; pointer-events: none; }
+            to { opacity: 1; pointer-events: auto; }
+        }
     }
     .toast-box {
         position: fixed;
@@ -1068,41 +1143,7 @@ page = st.sidebar.radio("Bölmə seçin", PAGES, key="page", label_visibility="c
 
 load_watchlist()
 
-# Yuxarı sağda istək siyahısı
-with st.container(key="wl_top"):
-    watchlist = st.session_state.get("watchlist", [])
-    with st.popover(f"🔖 İSTƏK SİYAHISI ({len(watchlist)})"):
-        if not watchlist:
-            st.write("Siyahı boşdur. Posterin üstündəki ＋ işarəsinə basın.")
-        for w in list(watchlist):
-            c1, c2, c3, c4 = st.columns([2, 5, 1, 1])
-            with c1:
-                st.markdown(
-                    f'<img src="{TMDB_IMG}w92{w["poster_path"]}" style="width:100%;border-radius:6px">',
-                    unsafe_allow_html=True,
-                )
-            with c2:
-                year = f" ({w['year']})" if w.get("year") else ""
-                kind_label = "Film" if w["kind"] == "movie" else "Serial"
-                st.markdown(f"**{html.escape(w['title'])}**{year}  \n{kind_label}")
-            with c3:
-                watched_clicked = st.button("✓", key=f"watched_{w['key']}", help="İzlədim: posteri Diskə yüklə")
-            with c4:
-                remove_clicked = st.button("✕", key=f"remove_{w['key']}", help="Siyahıdan çıxar")
-            if remove_clicked:
-                remove_from_watchlist(w["key"])
-                st.rerun()
-            if watched_clicked:
-                try:
-                    status = upload_tmdb_item(w, get_library())
-                except Exception as e:
-                    st.error(f"Xəta: {e}")
-                    status = "error"
-                if status == "dup":
-                    remove_from_watchlist(w["key"])
-                if status in ("ok", "dup"):
-                    st.session_state.pop("library", None)
-                    st.rerun()
+st.markdown('<div id="page-top"></div><a class="to-top" href="#page-top" target="_self" title="Yuxarı">▲</a>', unsafe_allow_html=True)
 
 # Yuxarıda sayğaclar
 counters_placeholder = st.empty()
@@ -1114,9 +1155,9 @@ elif page == PAGE_MANUAL:
     page_manual()
 elif page == PAGE_CSV:
     page_csv()
-elif page == PAGE_SEARCH:
-    page_search()
+elif page == PAGE_WATCH:
+    page_watchlist()
 else:
-    page_refresh()
+    page_search()
 
 st.caption("This product uses the TMDB API but is not endorsed or certified by TMDB.")
