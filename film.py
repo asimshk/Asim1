@@ -9,10 +9,12 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 from pathlib import Path
 
 import streamlit as st
+import streamlit.components.v1 as components
 from google import genai
 from google.genai import types
 from googleapiclient.discovery import build
@@ -40,17 +42,20 @@ MAX_FILES = 15
 BACKGROUND_FILE = Path(__file__).parent / "background.jpg"
 TMDB_IMG = "https://image.tmdb.org/t/p/"
 
-PAGE_HOME = "🏠 Ana səhifə"
-PAGE_MANUAL = "📤 Şəkillə poster əlavə et"
-PAGE_CSV = "📄 IMDb CSV ilə əlavə et"
-PAGE_SEARCH = "🔎 Ad ilə axtar"
-PAGE_WATCH = "🔖 İstək siyahısı"
+PAGE_HOME = "Ana səhifə"
+PAGE_WATCH = "İstək siyahısı"
+PAGE_MANUAL = "Şəkillə poster əlavə et"
+PAGE_CSV = "IMDb CSV ilə əlavə et"
+PAGE_SEARCH = "Ad ilə axtar"
 PAGES = [PAGE_HOME, PAGE_WATCH, PAGE_MANUAL, PAGE_CSV, PAGE_SEARCH]
+
+MARVEL_COMPANIES = "420|7505|19551|13252"  # Marvel Studios, Entertainment, Television, Animation
 
 SECTIONS = [
     ("top", "⭐ İzləmədiyiniz yüksək reytinqlilər"),
     ("new", "🆕 Yeni çıxanlar"),
     ("gems", "💎 Gizli incilər"),
+    ("adult", "🔞 18+ yaş məhdudiyyəti"),
     ("soon", "📅 Yaxında çıxacaqlar"),
 ]
 
@@ -291,8 +296,58 @@ def lookup_tmdb(title: str, media_type: str) -> dict:
     return props
 
 
+def build_item(r: dict, kind: str):
+    if not r.get("poster_path"):
+        return None
+    date_str = r.get("release_date") or r.get("first_air_date") or ""
+    return {
+        "key": f"{kind}:{r['id']}",
+        "kind": kind,
+        "title": r.get("title") or r.get("name") or "?",
+        "year": date_str[:4],
+        "date": date_str,
+        "rating": round(r.get("vote_average") or 0, 1),
+        "popularity": r.get("popularity") or 0,
+        "poster_path": r["poster_path"],
+    }
+
+
+def fetch_adult(kind: str):
+    """18+ filmlər (ABŞ: R / NC-17) və seriallar (TV-MA)."""
+    if kind == "movie":
+        items = []
+        for page in range(1, 4):
+            data = tmdb_get("/discover/movie", {
+                "include_adult": "false", "sort_by": "popularity.desc", "certification_country": "US",
+                "certification.gte": "R", "vote_count.gte": "200", "page": page,
+            })
+            items += [build_item(r, "movie") for r in data.get("results", [])]
+        return [i for i in items if i]
+
+    candidates = []
+    for page in range(1, 4):
+        data = tmdb_get("/discover/tv", {
+            "include_adult": "false", "sort_by": "popularity.desc", "vote_count.gte": "300", "page": page,
+        })
+        candidates += [i for i in (build_item(r, "tv") for r in data.get("results", [])) if i]
+
+    def is_mature(item):
+        try:
+            ratings = tmdb_get(f"/tv/{item['key'].split(':')[1]}/content_ratings").get("results", [])
+        except Exception:
+            return False
+        return any(r.get("iso_3166_1") == "US" and r.get("rating") == "TV-MA" for r in ratings)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        flags = list(pool.map(is_mature, candidates))
+    return [i for i, mature in zip(candidates, flags) if mature]
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
 def fetch_section(kind: str, section: str, today_iso: str):
+    if section == "adult":
+        return fetch_adult(kind)
+
     today = date.fromisoformat(today_iso)
     date_key = "primary_release_date" if kind == "movie" else "first_air_date"
     if section == "top":
@@ -317,20 +372,119 @@ def fetch_section(kind: str, section: str, today_iso: str):
     items = []
     for page in range(1, pages + 1):
         data = tmdb_get(path, dict(params, page=page))
-        for r in data.get("results", []):
-            if not r.get("poster_path"):
-                continue
-            date_str = r.get("release_date") or r.get("first_air_date") or ""
-            items.append({
-                "key": f"{kind}:{r['id']}",
-                "kind": kind,
-                "title": r.get("title") or r.get("name") or "?",
-                "year": date_str[:4],
-                "date": date_str,
-                "rating": round(r.get("vote_average") or 0, 1),
-                "poster_path": r["poster_path"],
+        items += [build_item(r, kind) for r in data.get("results", [])]
+    return [i for i in items if i]
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_marvel(today_iso: str):
+    """Marvel filmləri, serialları, animasiyaları və TV şouları (populyarlığa görə)."""
+    items, seen = [], set()
+    for kind in ("movie", "tv"):
+        for page in range(1, 4):
+            data = tmdb_get(f"/discover/{kind}", {
+                "with_companies": MARVEL_COMPANIES, "sort_by": "popularity.desc",
+                "include_adult": "false", "page": page,
             })
+            for r in data.get("results", []):
+                item = build_item(r, kind)
+                if item and item["key"] not in seen:
+                    seen.add(item["key"])
+                    items.append(item)
+    items.sort(key=lambda i: i["popularity"], reverse=True)
     return items
+
+
+def age_label(cert: str) -> str:
+    c = (cert or "").upper()
+    if not c:
+        return "Məlumat yoxdur"
+    if c in ("G", "TV-G", "TV-Y", "TV-Y7", "TV-Y7-FV"):
+        return f"Hamı üçün ({cert})"
+    if c in ("PG", "TV-PG"):
+        return f"Ailə, valideyn nəzarəti ilə ({cert})"
+    if c == "PG-13":
+        return f"13+ ({cert})"
+    if c == "TV-14":
+        return f"14+ ({cert})"
+    if c in ("R", "NC-17", "TV-MA"):
+        return f"18+ ({cert})"
+    return cert
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def fetch_details(kind: str, tmdb_id: str) -> dict:
+    extra = "release_dates" if kind == "movie" else "content_ratings"
+    d = tmdb_get(f"/{kind}/{tmdb_id}", {"append_to_response": extra})
+
+    cert = ""
+    if kind == "movie":
+        for c in (d.get("release_dates") or {}).get("results", []):
+            if c.get("iso_3166_1") == "US":
+                for r in c.get("release_dates", []):
+                    if r.get("certification"):
+                        cert = r["certification"]
+                        break
+    else:
+        for c in (d.get("content_ratings") or {}).get("results", []):
+            if c.get("iso_3166_1") == "US":
+                cert = c.get("rating") or ""
+
+    if kind == "movie":
+        minutes = d.get("runtime") or 0
+        runtime = f"{minutes // 60} saat {minutes % 60} dəq" if minutes else "Məlumat yoxdur"
+    else:
+        ep = (d.get("episode_run_time") or [0])[0]
+        parts = []
+        if d.get("number_of_seasons"):
+            parts.append(f"{d['number_of_seasons']} sezon")
+        if ep:
+            parts.append(f"epizod ~{ep} dəq")
+        runtime = ", ".join(parts) or "Məlumat yoxdur"
+
+    countries = [c.get("name") for c in d.get("production_countries") or [] if c.get("name")]
+    if not countries:
+        countries = d.get("origin_country") or []
+
+    return {
+        "year": (d.get("release_date") or d.get("first_air_date") or "")[:4] or "Məlumat yoxdur",
+        "companies": ", ".join(c["name"] for c in d.get("production_companies") or []) or "Məlumat yoxdur",
+        "countries": ", ".join(countries) or "Məlumat yoxdur",
+        "runtime": runtime,
+        "age": age_label(cert),
+        "overview": d.get("overview") or "Qısa məlumat yoxdur.",
+    }
+
+
+@st.dialog("Ətraflı məlumat")
+def show_details(item: dict):
+    try:
+        d = fetch_details(item["kind"], item["key"].split(":")[1])
+    except Exception as e:
+        st.error(f"Məlumat alınmadı: {e}")
+        return
+
+    c1, c2 = st.columns([2, 3])
+    with c1:
+        st.markdown(
+            f'<img src="{TMDB_IMG}w342{item["poster_path"]}" style="width:100%;border-radius:8px">',
+            unsafe_allow_html=True,
+        )
+    with c2:
+        st.markdown(f"**{html.escape(item['title'])}**")
+        st.markdown(
+            f"**İstehsal ili:** {html.escape(d['year'])}  \n"
+            f"**Şirkət:** {html.escape(d['companies'])}  \n"
+            f"**Ölkə:** {html.escape(d['countries'])}  \n"
+            f"**Müddət:** {html.escape(d['runtime'])}  \n"
+            f"**Yaş həddi:** {html.escape(d['age'])}"
+        )
+    st.markdown(f"**Qısa məlumat:** {html.escape(d['overview'])}")
+
+    in_list = any(w["key"] == item["key"] for w in st.session_state.get("watchlist", []))
+    if st.button("İstək siyahısından çıxar" if in_list else "＋ İstək siyahısına əlavə et", key="dlg_wl"):
+        toggle_watchlist(item)
+        st.rerun()
 
 
 # --------------------------------------------------------------- Köməkçi funksiyalar
@@ -468,6 +622,9 @@ def poster_card_html(item: dict, extra: str, size: str = "w342") -> str:
 
 
 def card_meta(item: dict, section: str) -> str:
+    if section == "marvel":
+        label = "Film" if item["kind"] == "movie" else "Serial"
+        return f"{label} · ⭐ {item['rating']}" if item.get("rating") else label
     if section == "soon" and item.get("date"):
         y, m, d = (item["date"].split("-") + ["", ""])[:3]
         return f"📅 {d}.{m}.{y}"
@@ -612,6 +769,16 @@ def process_items(images, csv_items, api_key, tmdb_key):
         show_toast("Yükləmə tamamlandı")
 
 
+def render_cards(items, prefix: str, section: str):
+    for item in items:
+        uid = f"{prefix}_{item['key'].replace(':', '_')}"
+        with st.container(key=f"card_{uid}"):
+            st.markdown(poster_card_html(item, card_meta(item, section)), unsafe_allow_html=True)
+            st.button("＋", key=f"wl_{uid}", on_click=toggle_watchlist, args=(item,))
+            if st.button("i", key=f"det_{uid}"):  # posterin üstünü örtən görünməz düymə
+                show_details(item)
+
+
 def page_home():
     if not st.secrets.get("TMDB_API_KEY"):
         st.info("Kəşf siyahıları üçün `TMDB_API_KEY` `st.secrets` daxilində olmalıdır.")
@@ -627,6 +794,27 @@ def page_home():
     wl_keys = {w["key"] for w in st.session_state.get("watchlist", [])}
     today_iso = date.today().isoformat()
 
+    def pick(items, limit=10):
+        # İzlənənlər və istək siyahısına əlavə olunanlar çıxarılır, yerinə növbətilər gəlir
+        return [
+            i for i in items
+            if i["key"] not in watched_keys and i["key"] not in wl_keys
+            and normalize(i["title"]) not in watched_names
+        ][:limit]
+
+    # Ən başda: Marvel
+    st.markdown('<div class="kind-head marvel">MARVEL</div>', unsafe_allow_html=True)
+    with st.container(key="sec_marvel_all"):
+        st.markdown('<div class="sec-title sec-marvel">Filmlər, seriallar, animasiyalar və TV şouları</div>', unsafe_allow_html=True)
+        try:
+            items = pick(fetch_marvel(today_iso))
+            if items:
+                render_cards(items, "marvel", "marvel")
+            else:
+                st.caption("Göstərmək üçün yeni nəticə yoxdur.")
+        except Exception as e:
+            st.warning(f"Marvel siyahısı yüklənmədi: {e}")
+
     for kind, text, css in (("movie", "FİLMLƏR", "movies"), ("tv", "SERİALLAR", "series")):
         st.markdown(f'<div class="kind-head {css}">{text}</div>', unsafe_allow_html=True)
         for section, label in SECTIONS:
@@ -641,27 +829,11 @@ def page_home():
                     st.warning(f"Siyahı yüklənmədi: {e}")
                     continue
 
-                items = [
-                    i for i in items
-                    if i["key"] not in watched_keys and normalize(i["title"]) not in watched_names
-                ][:10]
+                items = pick(items)
                 if not items:
                     st.caption("Göstərmək üçün yeni nəticə yoxdur.")
                     continue
-
-                for start in range(0, len(items), 5):
-                    cols = st.columns(5)
-                    for col, item in zip(cols, items[start:start + 5]):
-                        uid = f"{kind}_{section}_{item['key'].split(':')[1]}"
-                        with col:
-                            with st.container(key=f"card_{uid}"):
-                                st.markdown(poster_card_html(item, card_meta(item, section)), unsafe_allow_html=True)
-                                st.button(
-                                    "✓" if item["key"] in wl_keys else "＋",
-                                    key=f"wl_{uid}",
-                                    on_click=toggle_watchlist,
-                                    args=(item,),
-                                )
+                render_cards(items, f"{kind}_{section}", section)
 
 
 def page_watchlist():
@@ -975,14 +1147,30 @@ st.markdown(
         position: relative;
     }
     /* ＋ düyməsi posterin sol yuxarı küncünə sabitlənir */
-    [class*="st-key-card_"] [data-testid="stElementContainer"]:has(button) {
+    [class*="st-key-wl_"] {
         position: absolute !important;
         top: 6px;
         left: 6px;
         width: auto !important;
         height: auto !important;
         margin: 0 !important;
+        z-index: 6;
+    }
+    /* Posterin üstünü örtən görünməz düymə: klikləyəndə məlumat pəncərəsi açılır */
+    [class*="st-key-det_"] {
+        position: absolute !important;
+        top: 0;
+        left: 0;
+        width: 100% !important;
+        aspect-ratio: 2 / 3;
+        margin: 0 !important;
         z-index: 5;
+    }
+    [class*="st-key-det_"] .stButton, [class*="st-key-det_"] button {
+        width: 100%;
+        height: 100%;
+        opacity: 0;
+        cursor: pointer;
     }
     [class*="st-key-card_"] .stButton {
         width: auto;
@@ -1031,6 +1219,62 @@ st.markdown(
     .sec-new, [class*="st-key-sec_new_"] { color: #29b6f6; border-color: #29b6f6; }
     .sec-gems, [class*="st-key-sec_gems_"] { color: #b57bff; border-color: #b57bff; }
     .sec-soon, [class*="st-key-sec_soon_"] { color: #ff8a3d; border-color: #ff8a3d; }
+    .sec-adult, [class*="st-key-sec_adult_"] { color: #3ddc97; border-color: #3ddc97; }
+    .sec-marvel, [class*="st-key-sec_marvel_"] { color: #ff3030; border-color: #ff3030; }
+    .kind-head.marvel {
+        color: #ff5252;
+        border: 2px solid #ff1f1f;
+        text-shadow: 0 0 6px #ff1f1f, 0 0 16px #ff1f1f;
+        box-shadow: 0 0 12px #ff1f1f, inset 0 0 12px rgba(255, 31, 31, 0.35);
+    }
+
+    /* Poster kartları şəbəkə kimi: kompüterdə 5, telefonda 2 sütun */
+    [class*="st-key-sec_"] {
+        display: grid !important;
+        grid-template-columns: repeat(5, minmax(0, 1fr));
+        gap: 10px;
+    }
+    [class*="st-key-sec_"] > :first-child {
+        grid-column: 1 / -1;
+    }
+    @media (max-width: 640px) {
+        [class*="st-key-sec_"] {
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+            gap: 12px;
+        }
+        .ptitle { font-size: 0.95rem; }
+        .pmeta { font-size: 0.85rem; }
+    }
+
+    /* Menyu şrifti */
+    .menu-title {
+        font-family: 'Montserrat Alternates', sans-serif;
+        font-weight: 900;
+        font-size: 1.6rem;
+        letter-spacing: 3px;
+        color: #5cf0ff;
+        text-shadow: 0 0 8px #00e5ff;
+        margin-bottom: 8px;
+    }
+    [data-testid="stSidebar"] [data-testid="stRadio"] label > div:first-child {
+        display: none;
+    }
+    [data-testid="stSidebar"] [data-testid="stRadio"] label {
+        padding: 10px 4px;
+        cursor: pointer;
+    }
+    [data-testid="stSidebar"] [data-testid="stRadio"] label p {
+        font-family: 'Montserrat Alternates', sans-serif !important;
+        font-weight: 900 !important;
+        font-size: 1.3rem !important;
+        letter-spacing: 1px;
+        color: #ffd54a !important;
+        text-shadow: 0 0 8px rgba(255, 213, 74, 0.45);
+    }
+    [data-testid="stSidebar"] [data-testid="stRadio"] label:has(input:checked) p {
+        color: #ff4ecd !important;
+        text-shadow: 0 0 10px #ff2fd0;
+    }
     [class*="st-key-card_"] .stButton button {
         min-height: 0;
         padding: 0 9px;
@@ -1138,8 +1382,21 @@ else:
     st.warning("`background.jpg` faylı tapılmadı. Onu bu kodla eyni qovluğa əlavə edin.")
 
 # Sol menyu (3 xətt düyməsi ilə açılır)
-st.sidebar.markdown("### ☰ MENYU")
+st.sidebar.markdown('<div class="menu-title">MENYU</div>', unsafe_allow_html=True)
 page = st.sidebar.radio("Bölmə seçin", PAGES, key="page", label_visibility="collapsed")
+
+# Menyudan bölmə seçiləndə menyu avtomatik bağlanır
+prev_page = st.session_state.get("_prev_page")
+st.session_state["_prev_page"] = page
+if prev_page is not None and prev_page != page:
+    components.html(
+        f"<script>/* {time.time_ns()} */"
+        "setTimeout(function(){try{const d=window.parent.document;"
+        "const sel=['[data-testid=\"stSidebarCollapseButton\"] button','[data-testid=\"stSidebarCollapseButton\"]',"
+        "'[data-testid=\"stSidebarHeader\"] button'];"
+        "for(const s of sel){const b=d.querySelector(s);if(b){b.click();break;}}}catch(e){}},200);</script>",
+        height=0,
+    )
 
 load_watchlist()
 
